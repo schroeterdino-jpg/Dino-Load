@@ -1,0 +1,604 @@
+package de.schroeter.dinoload;
+
+import android.app.Activity;
+import android.app.DownloadManager;
+import android.content.BroadcastReceiver;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.ContentValues;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.SharedPreferences;
+import android.content.res.ColorStateList;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Environment;
+import android.os.Handler;
+import android.os.Looper;
+import android.provider.MediaStore;
+import android.text.InputType;
+import android.util.TypedValue;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.Button;
+import android.widget.EditText;
+import android.widget.LinearLayout;
+import android.widget.ProgressBar;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import com.yausername.ffmpeg.FFmpeg;
+import com.yausername.youtubedl_android.YoutubeDL;
+import com.yausername.youtubedl_android.YoutubeDLRequest;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+import kotlin.Unit;
+
+/** Dino Load: Link einfuegen, Download druecken, fertig. Video oder MP3, direkt aufs Handy. */
+public class MainActivity extends Activity {
+
+    static final String REPO = "schroeterdino-jpg/Dino-Load";
+    static final int BG = 0xFF0B0B12, KARTE = 0xFF171722, AKZENT = 0xFFFF8A1F, TEXT = 0xFFF2F2F7, GRAU = 0xFF9A9AB0, ROT = 0xFFFF6B6B;
+
+    private final Handler h = new Handler(Looper.getMainLooper());
+    private final ExecutorService arbeit = Executors.newSingleThreadExecutor();
+    private final ExecutorService netz = Executors.newCachedThreadPool();
+
+    private EditText feld;
+    private Button bVideo, bTon, bGo, bAbbruch, bPaste, bLeer, bUpd, bAppUpd;
+    private ProgressBar balken;
+    private TextView status, version;
+    private LinearLayout liste, wurzel;
+    private TextView listenKopf;
+
+    private boolean bereit = false, laeuft = false, nurTon = false, abgebrochen = false;
+    private String procId = null;
+    private String updUrl = null;
+    private long downloadId = -1;
+    private BroadcastReceiver downloadFertig;
+    private SharedPreferences sp;
+
+    // ---------- Aufbau ----------
+    int dp(int v) { return (int) TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, getResources().getDisplayMetrics()); }
+
+    GradientDrawable rund(int farbe, int radius) {
+        GradientDrawable g = new GradientDrawable();
+        g.setColor(farbe); g.setCornerRadius(dp(radius));
+        return g;
+    }
+
+    Button knopf(String text, int hinter, int vorne, int sp) {
+        Button b = new Button(this);
+        b.setText(text); b.setAllCaps(false); b.setTextColor(vorne); b.setTextSize(sp);
+        b.setTypeface(Typeface.DEFAULT_BOLD);
+        b.setBackground(rund(hinter, 14));
+        b.setStateListAnimator(null);
+        return b;
+    }
+
+    LinearLayout.LayoutParams lp(int w, int hh, float gewicht, int l, int t, int r, int b) {
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(w, hh, gewicht);
+        p.setMargins(dp(l), dp(t), dp(r), dp(b));
+        return p;
+    }
+
+    TextView text(String s, int sz, int farbe, boolean fett) {
+        TextView t = new TextView(this);
+        t.setText(s); t.setTextSize(sz); t.setTextColor(farbe);
+        if (fett) t.setTypeface(Typeface.DEFAULT_BOLD);
+        return t;
+    }
+
+    @Override
+    protected void onCreate(Bundle b) {
+        super.onCreate(b);
+        sp = getSharedPreferences("dinoload", MODE_PRIVATE);
+        getWindow().setStatusBarColor(BG);
+        getWindow().setNavigationBarColor(BG);
+
+        ScrollView sv = new ScrollView(this);
+        sv.setBackgroundColor(BG);
+        sv.setFillViewport(true);
+        wurzel = new LinearLayout(this);
+        wurzel.setOrientation(LinearLayout.VERTICAL);
+        wurzel.setPadding(dp(20), dp(36), dp(20), dp(28));
+        sv.addView(wurzel, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        setContentView(sv);
+
+        wurzel.addView(text("Dino Load", 32, TEXT, true));
+        wurzel.addView(text("Link einfügen, Download drücken, fertig.", 15, GRAU, false), lp(-2, -2, 0, 0, 2, 0, 18));
+
+        feld = new EditText(this);
+        feld.setHint("Link hier einfügen");
+        feld.setHintTextColor(GRAU); feld.setTextColor(TEXT); feld.setTextSize(16);
+        feld.setBackground(rund(KARTE, 14));
+        feld.setPadding(dp(16), dp(14), dp(16), dp(14));
+        feld.setMinLines(2);
+        feld.setGravity(Gravity.TOP);
+        feld.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
+        wurzel.addView(feld, lp(-1, -2, 0, 0, 0, 0, 10));
+
+        LinearLayout z1 = new LinearLayout(this);
+        bPaste = knopf("Einfügen", KARTE, TEXT, 16);
+        bLeer = knopf("Leeren", KARTE, TEXT, 16);
+        z1.addView(bPaste, lp(0, dp(52), 1, 0, 0, 6, 0));
+        z1.addView(bLeer, lp(0, dp(52), 1, 6, 0, 0, 0));
+        wurzel.addView(z1, lp(-1, -2, 0, 0, 0, 0, 14));
+
+        LinearLayout z2 = new LinearLayout(this);
+        bVideo = knopf("Video", AKZENT, BG, 17);
+        bTon = knopf("MP3 (nur Ton)", KARTE, TEXT, 17);
+        z2.addView(bVideo, lp(0, dp(56), 1, 0, 0, 6, 0));
+        z2.addView(bTon, lp(0, dp(56), 1, 6, 0, 0, 0));
+        wurzel.addView(z2, lp(-1, -2, 0, 0, 0, 0, 14));
+
+        bGo = knopf("Download", AKZENT, BG, 22);
+        wurzel.addView(bGo, lp(-1, dp(68), 0, 0, 0, 0, 10));
+
+        balken = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        balken.setMax(1000);
+        balken.setProgressTintList(ColorStateList.valueOf(AKZENT));
+        balken.setProgressBackgroundTintList(ColorStateList.valueOf(KARTE));
+        wurzel.addView(balken, lp(-1, dp(10), 0, 0, 4, 0, 6));
+
+        status = text("Wird vorbereitet …", 15, GRAU, false);
+        wurzel.addView(status, lp(-1, -2, 0, 0, 0, 0, 8));
+
+        bAbbruch = knopf("Abbrechen", KARTE, ROT, 16);
+        wurzel.addView(bAbbruch, lp(-1, dp(50), 0, 0, 0, 0, 6));
+        bAbbruch.setVisibility(View.GONE);
+
+        listenKopf = text("Fertig geladen", 18, TEXT, true);
+        wurzel.addView(listenKopf, lp(-2, -2, 0, 0, 18, 0, 8));
+        liste = new LinearLayout(this);
+        liste.setOrientation(LinearLayout.VERTICAL);
+        wurzel.addView(liste, lp(-1, -2, 0, 0, 0, 0, 0));
+
+        View fuell = new View(this);
+        wurzel.addView(fuell, lp(-1, 0, 1, 0, 0, 0, 0));
+
+        bUpd = knopf("Downloader aktualisieren", KARTE, TEXT, 15);
+        wurzel.addView(bUpd, lp(-1, dp(48), 0, 0, 22, 0, 8));
+        bAppUpd = knopf("Nach App-Update suchen", KARTE, TEXT, 15);
+        wurzel.addView(bAppUpd, lp(-1, dp(48), 0, 0, 0, 0, 8));
+        version = text("", 12, GRAU, false);
+        version.setGravity(Gravity.CENTER);
+        wurzel.addView(version, lp(-1, -2, 0, 0, 4, 0, 0));
+
+        bPaste.setOnClickListener(v -> einfuegen(true));
+        bLeer.setOnClickListener(v -> feld.setText(""));
+        bVideo.setOnClickListener(v -> modus(false));
+        bTon.setOnClickListener(v -> modus(true));
+        bGo.setOnClickListener(v -> starten());
+        bAbbruch.setOnClickListener(v -> abbrechen());
+        bUpd.setOnClickListener(v -> downloaderAktualisieren());
+        bAppUpd.setOnClickListener(v -> {
+            if (updUrl != null) updateLaden(updUrl); else appUpdateSuchen(true);
+        });
+
+        modus(false);
+        knoepfe();
+        listeZeigen();
+        linkAusIntent(getIntent());
+
+        try {
+            String vn = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+            version.setText("Dino Load " + vn);
+        } catch (Throwable ignored) { }
+
+        arbeit.execute(() -> {
+            try {
+                YoutubeDL.getInstance().init(getApplication());
+                FFmpeg.getInstance().init(getApplication());
+                bereit = true;
+                ui(() -> { status("Bereit. Link einfügen und Download drücken."); knoepfe(); versionZeigen(); });
+            } catch (Throwable t) {
+                ui(() -> status("Start fehlgeschlagen: " + kurz(t)));
+                return;
+            }
+            // Downloader alle paar Tage von selbst auffrischen (YouTube und Co. aendern oft etwas)
+            long zuletzt = sp.getLong("ytdlpUpdate", 0);
+            if (System.currentTimeMillis() - zuletzt > 3L * 24 * 3600 * 1000) {
+                try {
+                    YoutubeDL.getInstance().updateYoutubeDL(getApplication(), YoutubeDL.UpdateChannel.NIGHTLY.INSTANCE);
+                    sp.edit().putLong("ytdlpUpdate", System.currentTimeMillis()).apply();
+                    ui(this::versionZeigen);
+                } catch (Throwable ignored) { }
+            }
+        });
+        appUpdateSuchen(false);
+    }
+
+    @Override
+    protected void onNewIntent(Intent in) {
+        super.onNewIntent(in);
+        setIntent(in);
+        linkAusIntent(in);
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        // Liegt ein Link in der Zwischenablage und das Feld ist leer: gleich einfuegen
+        if (hasFocus && feld != null && feld.getText().length() == 0 && !laeuft) einfuegen(false);
+    }
+
+    @Override
+    protected void onDestroy() {
+        super.onDestroy();
+        if (downloadFertig != null) { try { unregisterReceiver(downloadFertig); } catch (Throwable ignored) { } }
+    }
+
+    // ---------- kleine Helfer ----------
+    void ui(Runnable r) { runOnUiThread(r); }
+
+    void status(final String s) { ui(() -> status.setText(s)); }
+
+    void toast(String s) { Toast.makeText(this, s, Toast.LENGTH_SHORT).show(); }
+
+    void versionZeigen() {
+        try {
+            String v = YoutubeDL.getInstance().versionName(getApplication());
+            String alt = version.getText().toString();
+            int i = alt.indexOf(" | ");
+            if (i >= 0) alt = alt.substring(0, i);
+            if (v != null) version.setText(alt + " | Downloader " + v);
+        } catch (Throwable ignored) { }
+    }
+
+    void knoepfe() {
+        boolean frei = bereit && !laeuft;
+        bGo.setEnabled(frei); bGo.setAlpha(frei ? 1f : 0.45f);
+        bUpd.setEnabled(frei); bUpd.setAlpha(frei ? 1f : 0.45f);
+        bVideo.setEnabled(!laeuft); bTon.setEnabled(!laeuft);
+        bAbbruch.setVisibility(laeuft ? View.VISIBLE : View.GONE);
+        wurzel.setKeepScreenOn(laeuft);
+    }
+
+    void modus(boolean ton) {
+        nurTon = ton;
+        bVideo.setBackground(rund(ton ? KARTE : AKZENT, 14)); bVideo.setTextColor(ton ? TEXT : BG);
+        bTon.setBackground(rund(ton ? AKZENT : KARTE, 14)); bTon.setTextColor(ton ? BG : TEXT);
+    }
+
+    static String linkAusText(String s) {
+        if (s == null) return null;
+        Matcher m = Pattern.compile("https?://[^\\s]+").matcher(s);
+        if (!m.find()) return null;
+        String u = m.group();
+        while (u.length() > 0 && ".,;)]}\"'".indexOf(u.charAt(u.length() - 1)) >= 0) u = u.substring(0, u.length() - 1);
+        return u;
+    }
+
+    void einfuegen(boolean laut) {
+        try {
+            ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+            ClipData cd = cm.getPrimaryClip();
+            if (cd == null || cd.getItemCount() == 0) { if (laut) toast("Zwischenablage ist leer"); return; }
+            CharSequence t = cd.getItemAt(0).coerceToText(this);
+            String link = linkAusText(t == null ? null : t.toString());
+            if (link == null) { if (laut) toast("In der Zwischenablage ist kein Link"); return; }
+            feld.setText(link);
+        } catch (Throwable ignored) { }
+    }
+
+    void linkAusIntent(Intent in) {
+        if (in == null || !Intent.ACTION_SEND.equals(in.getAction())) return;
+        String link = linkAusText(in.getStringExtra(Intent.EXTRA_TEXT));
+        if (link != null) { feld.setText(link); status("Link übernommen. Download drücken."); }
+    }
+
+    static String kurz(Throwable t) {
+        String m = String.valueOf(t.getMessage());
+        String best = null;
+        for (String z : m.split("\n")) {
+            String s = z.trim();
+            if (s.startsWith("ERROR:")) { best = s; break; }
+            if (s.length() > 0) best = s;
+        }
+        if (best == null) best = m;
+        if (best.length() > 220) best = best.substring(0, 220) + " …";
+        return best;
+    }
+
+    // ---------- Download ----------
+    void starten() {
+        if (!bereit || laeuft) return;
+        final String url = linkAusText(feld.getText().toString());
+        if (url == null) { toast("Bitte erst einen Link einfügen"); return; }
+        final boolean ton = nurTon;
+        final String pid = "dl" + System.currentTimeMillis();
+        procId = pid; abgebrochen = false; laeuft = true;
+        knoepfe();
+        balken.setProgress(0);
+        status("Starte …");
+
+        arbeit.execute(() -> {
+            File dir = new File(getCacheDir(), "dl/" + System.currentTimeMillis());
+            dir.mkdirs();
+            try {
+                YoutubeDLRequest rq = new YoutubeDLRequest(url);
+                rq.addOption("--no-playlist");
+                rq.addOption("--no-mtime");
+                rq.addOption("--windows-filenames");
+                rq.addOption("-o", dir.getAbsolutePath() + "/%(title).100B.%(ext)s");
+                if (ton) {
+                    rq.addOption("-f", "ba/b");
+                    rq.addOption("-x");
+                    rq.addOption("--audio-format", "mp3");
+                    rq.addOption("--audio-quality", "0");
+                } else {
+                    rq.addOption("-f", "bv*[vcodec^=avc1][height<=1080]+ba[ext=m4a]/bv*[height<=1080]+ba/b[height<=1080]/b");
+                    rq.addOption("--merge-output-format", "mp4");
+                }
+                YoutubeDL.getInstance().execute(rq, pid, (p, eta, line) -> {
+                    fortschritt(p, eta, line);
+                    return Unit.INSTANCE;
+                });
+                File f = besteDatei(dir, ton);
+                if (f == null) throw new Exception("Es kam keine Datei an");
+                status("Wird gespeichert …");
+                final Eintrag e = speichern(f);
+                merken(e);
+                ui(() -> {
+                    balken.setProgress(1000);
+                    status("Fertig: " + e.titel);
+                    listeZeigen();
+                });
+            } catch (Throwable t) {
+                if (abgebrochen) {
+                    ui(() -> { balken.setProgress(0); status("Abgebrochen"); });
+                } else {
+                    final String m = kurz(t);
+                    ui(() -> { balken.setProgress(0); status("Das ging nicht: " + m + "\nTipp: unten \"Downloader aktualisieren\" drücken und noch einmal versuchen."); });
+                }
+            } finally {
+                loeschen(dir);
+                laeuft = false;
+                ui(this::knoepfe);
+            }
+        });
+    }
+
+    void fortschritt(float p, long eta, String line) {
+        final String l = line == null ? "" : line;
+        if (l.contains("[Merger]") || l.contains("[ExtractAudio]") || l.contains("[VideoConvertor]") || l.contains("[Fixup")) {
+            ui(() -> { balken.setProgress(1000); status.setText("Wird fertig gemacht …"); });
+            return;
+        }
+        final int pr = p < 0 ? 0 : (int) (p * 10);
+        final String s = p < 0 ? "Lade …" : String.format(Locale.GERMANY, "Lade … %.0f %%%s", p, eta > 0 ? "  (noch " + eta + " s)" : "");
+        ui(() -> { balken.setProgress(pr); status.setText(s); });
+    }
+
+    void abbrechen() {
+        if (!laeuft || procId == null) return;
+        abgebrochen = true;
+        final String pid = procId;
+        new Thread(() -> { try { YoutubeDL.getInstance().destroyProcessById(pid); } catch (Throwable ignored) { } }).start();
+        status("Wird abgebrochen …");
+    }
+
+    static File besteDatei(File dir, boolean ton) {
+        File[] fs = dir.listFiles();
+        if (fs == null) return null;
+        String ok = ",mp4,mkv,webm,mov,m4v,3gp,m4a,mp3,opus,ogg,aac,flac,wav,";
+        File best = null;
+        for (File f : fs) {
+            String n = f.getName().toLowerCase(Locale.ROOT);
+            int i = n.lastIndexOf('.');
+            if (i < 0) continue;
+            String ext = n.substring(i + 1);
+            if (!ok.contains("," + ext + ",")) continue;
+            if (ton && ext.equals("mp3")) return f;
+            if (best == null || f.length() > best.length()) best = f;
+        }
+        return best;
+    }
+
+    static void loeschen(File f) {
+        try {
+            File[] k = f.listFiles();
+            if (k != null) for (File x : k) loeschen(x);
+            f.delete();
+        } catch (Throwable ignored) { }
+    }
+
+    static String mimeFuer(String ext) {
+        switch (ext) {
+            case "mp3": return "audio/mpeg";
+            case "m4a": return "audio/mp4";
+            case "opus": case "ogg": return "audio/ogg";
+            case "aac": return "audio/aac";
+            case "flac": return "audio/flac";
+            case "wav": return "audio/x-wav";
+            case "webm": return "video/webm";
+            case "mkv": return "video/x-matroska";
+            case "mov": return "video/quicktime";
+            case "3gp": return "video/3gpp";
+            default: return "video/mp4";
+        }
+    }
+
+    static class Eintrag { String titel, uri, mime; }
+
+    /** Datei in die Galerie (Filme/Dino Load) oder zur Musik (Musik/Dino Load) kopieren. */
+    Eintrag speichern(File f) throws Exception {
+        String name = f.getName();
+        int i = name.lastIndexOf('.');
+        String ext = i >= 0 ? name.substring(i + 1).toLowerCase(Locale.ROOT) : "mp4";
+        String mime = mimeFuer(ext);
+        boolean audio = mime.startsWith("audio/");
+        ContentValues v = new ContentValues();
+        v.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
+        v.put(MediaStore.MediaColumns.MIME_TYPE, mime);
+        v.put(MediaStore.MediaColumns.RELATIVE_PATH, (audio ? Environment.DIRECTORY_MUSIC : Environment.DIRECTORY_MOVIES) + "/Dino Load");
+        v.put(MediaStore.MediaColumns.IS_PENDING, 1);
+        Uri sammlung = audio ? MediaStore.Audio.Media.EXTERNAL_CONTENT_URI : MediaStore.Video.Media.EXTERNAL_CONTENT_URI;
+        Uri u = getContentResolver().insert(sammlung, v);
+        if (u == null) throw new Exception("Speichern auf dem Handy ging nicht");
+        try (InputStream in = new FileInputStream(f); OutputStream out = getContentResolver().openOutputStream(u)) {
+            if (out == null) throw new Exception("Speichern auf dem Handy ging nicht");
+            byte[] buf = new byte[65536]; int n;
+            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+        } catch (Exception e) {
+            getContentResolver().delete(u, null, null);
+            throw e;
+        }
+        ContentValues fertig = new ContentValues();
+        fertig.put(MediaStore.MediaColumns.IS_PENDING, 0);
+        getContentResolver().update(u, fertig, null, null);
+        Eintrag e = new Eintrag();
+        e.titel = i > 0 ? name.substring(0, i) : name;
+        e.uri = u.toString();
+        e.mime = mime;
+        return e;
+    }
+
+    // ---------- Liste der fertigen Downloads ----------
+    void merken(Eintrag e) {
+        try {
+            JSONArray alt = new JSONArray(sp.getString("liste", "[]"));
+            JSONArray neu = new JSONArray();
+            neu.put(new JSONObject().put("t", e.titel).put("u", e.uri).put("m", e.mime));
+            for (int i = 0; i < alt.length() && neu.length() < 30; i++) neu.put(alt.get(i));
+            sp.edit().putString("liste", neu.toString()).apply();
+        } catch (Throwable ignored) { }
+    }
+
+    void listeZeigen() {
+        liste.removeAllViews();
+        try {
+            JSONArray a = new JSONArray(sp.getString("liste", "[]"));
+            listenKopf.setVisibility(a.length() > 0 ? View.VISIBLE : View.GONE);
+            for (int i = 0; i < a.length(); i++) {
+                final JSONObject o = a.getJSONObject(i);
+                final boolean ton = o.optString("m").startsWith("audio/");
+                TextView t = text((ton ? "♪  " : "▶  ") + o.optString("t"), 15, TEXT, false);
+                t.setBackground(rund(KARTE, 12));
+                t.setPadding(dp(14), dp(14), dp(14), dp(14));
+                t.setMaxLines(2);
+                t.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                t.setOnClickListener(v -> oeffnen(o.optString("u"), o.optString("m")));
+                liste.addView(t, lp(-1, -2, 0, 0, 0, 0, 6));
+            }
+        } catch (Throwable ignored) { }
+    }
+
+    void oeffnen(String uri, String mime) {
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW).setDataAndType(Uri.parse(uri), mime)
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION));
+        } catch (Throwable t) {
+            toast("Die Datei lässt sich nicht öffnen (vielleicht gelöscht)");
+        }
+    }
+
+    // ---------- Downloader (yt-dlp) auffrischen ----------
+    void downloaderAktualisieren() {
+        if (!bereit || laeuft) return;
+        laeuft = true; knoepfe();
+        status("Downloader wird aktualisiert …");
+        arbeit.execute(() -> {
+            try {
+                YoutubeDL.UpdateStatus s = YoutubeDL.getInstance().updateYoutubeDL(getApplication(), YoutubeDL.UpdateChannel.NIGHTLY.INSTANCE);
+                sp.edit().putLong("ytdlpUpdate", System.currentTimeMillis()).apply();
+                status(s == YoutubeDL.UpdateStatus.ALREADY_UP_TO_DATE ? "Der Downloader ist schon aktuell." : "Der Downloader ist jetzt aktuell.");
+                ui(this::versionZeigen);
+            } catch (Throwable t) {
+                status("Aktualisieren ging nicht: " + kurz(t));
+            } finally {
+                laeuft = false;
+                ui(this::knoepfe);
+            }
+        });
+    }
+
+    // ---------- App-Update (neue APK von GitHub) ----------
+    void appUpdateSuchen(final boolean laut) {
+        netz.execute(() -> {
+            try {
+                HttpURLConnection c = (HttpURLConnection) new URL("https://api.github.com/repos/" + REPO + "/releases/latest").openConnection();
+                c.setConnectTimeout(15000); c.setReadTimeout(20000);
+                c.setRequestProperty("Accept", "application/vnd.github+json");
+                if (c.getResponseCode() != 200) throw new Exception("Server " + c.getResponseCode());
+                StringBuilder sb = new StringBuilder();
+                try (InputStream in = c.getInputStream()) {
+                    byte[] b = new byte[8192]; int n;
+                    while ((n = in.read(b)) > 0) sb.append(new String(b, 0, n, "UTF-8"));
+                }
+                JSONObject j = new JSONObject(sb.toString());
+                final int neu = Integer.parseInt(j.getString("tag_name").replaceAll("\\D+", ""));
+                final String url = j.getJSONArray("assets").getJSONObject(0).getString("browser_download_url");
+                long mein = getPackageManager().getPackageInfo(getPackageName(), 0).getLongVersionCode();
+                if (neu > mein) {
+                    ui(() -> { updUrl = url; bAppUpd.setText("Update installieren (Version " + neu + ")"); bAppUpd.setBackground(rund(AKZENT, 14)); bAppUpd.setTextColor(BG); });
+                } else if (laut) {
+                    ui(() -> toast("Du hast die neueste Version"));
+                }
+            } catch (Throwable t) {
+                if (laut) ui(() -> toast("Update-Suche ging gerade nicht"));
+            }
+        });
+    }
+
+    void updateLaden(final String url) {
+        try {
+            if (Build.VERSION.SDK_INT >= 26 && !getPackageManager().canRequestPackageInstalls()) {
+                startActivity(new Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + getPackageName())));
+                toast("Bitte \"Installieren erlauben\" einschalten und dann noch einmal drücken");
+                return;
+            }
+            final DownloadManager dm = (DownloadManager) getSystemService(Context.DOWNLOAD_SERVICE);
+            DownloadManager.Request r = new DownloadManager.Request(Uri.parse(url))
+                    .setTitle("Dino Load Update")
+                    .setMimeType("application/vnd.android.package-archive")
+                    .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE)
+                    .setDestinationInExternalFilesDir(this, Environment.DIRECTORY_DOWNLOADS, "DinoLoad-" + System.currentTimeMillis() + ".apk");
+            if (downloadFertig != null) { try { unregisterReceiver(downloadFertig); } catch (Throwable ignored) { } }
+            downloadFertig = new BroadcastReceiver() {
+                @Override
+                public void onReceive(Context c, Intent in) {
+                    long id = in.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1);
+                    if (id != downloadId) return;
+                    try { unregisterReceiver(this); } catch (Throwable ignored) { }
+                    downloadFertig = null;
+                    Uri u = dm.getUriForDownloadedFile(id);
+                    if (u == null) { status("Update konnte nicht geladen werden"); return; }
+                    try {
+                        startActivity(new Intent(Intent.ACTION_VIEW).setDataAndType(u, "application/vnd.android.package-archive")
+                                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK));
+                    } catch (Throwable t) { status("Update konnte nicht installiert werden"); }
+                }
+            };
+            IntentFilter f = new IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE);
+            if (Build.VERSION.SDK_INT >= 33) registerReceiver(downloadFertig, f, Context.RECEIVER_EXPORTED);
+            else registerReceiver(downloadFertig, f);
+            downloadId = dm.enqueue(r);
+            status("Update wird geladen …");
+        } catch (Throwable t) {
+            try { startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url))); } catch (Throwable ignored) { }
+        }
+    }
+}
