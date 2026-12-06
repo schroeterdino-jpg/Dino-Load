@@ -118,6 +118,11 @@ public class MainActivity extends Activity {
         b.setTypeface(Typeface.DEFAULT_BOLD);
         b.setBackground(rund(hinter, 14));
         b.setStateListAnimator(null);
+        // Text darf nie abgeschnitten werden: Rand klein, Schrift schrumpft bei Bedarf (auch bei grosser Handy-Schrift)
+        b.setPadding(dp(6), 0, dp(6), 0);
+        b.setMinHeight(0); b.setMinimumHeight(0); b.setMinWidth(0); b.setMinimumWidth(0);
+        b.setMaxLines(1);
+        b.setAutoSizeTextTypeUniformWithConfiguration(10, sz, 1, TypedValue.COMPLEX_UNIT_SP);
         return b;
     }
 
@@ -178,7 +183,7 @@ public class MainActivity extends Activity {
 
         LinearLayout z2 = new LinearLayout(this);
         bVideo = knopf("Video", AKZENT, BG, 17);
-        bTon = knopf("MP3 (nur Ton)", KARTE, TEXT, 17);
+        bTon = knopf("MP3 (Ton)", KARTE, TEXT, 17);
         z2.addView(bVideo, lp(0, dp(56), 1, 0, 0, 6, 0));
         z2.addView(bTon, lp(0, dp(56), 1, 6, 0, 0, 0));
         wurzel.addView(z2, lp(-1, -2, 0, 0, 0, 0, 10));
