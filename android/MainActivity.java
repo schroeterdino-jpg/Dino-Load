@@ -17,6 +17,7 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.res.ColorStateList;
+import android.graphics.Bitmap;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.net.ConnectivityManager;
@@ -30,12 +31,17 @@ import android.os.Handler;
 import android.os.Looper;
 import android.provider.MediaStore;
 import android.text.InputType;
+import android.text.TextUtils;
+import android.util.LruCache;
+import android.util.Size;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
 import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
@@ -56,6 +62,8 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -94,6 +102,11 @@ public class MainActivity extends Activity {
     private Switch wlanSchalter;
     private ProgressBar balken;
     private TextView status, version, listenKopf, listenTipp;
+    private Button tabV, tabM;
+    private LinearLayout tabZeile;
+    private boolean listeTon = false;
+    static final LruCache<String, Bitmap> BILDER = new LruCache<>(40);
+    static final ExecutorService bilderArbeit = Executors.newFixedThreadPool(2);
     private LinearLayout liste, wurzel;
 
     private boolean nurTon = false;
@@ -225,6 +238,14 @@ public class MainActivity extends Activity {
         wurzel.addView(listenKopf, lp(-2, -2, 0, 0, 18, 0, 2));
         listenTipp = text("Antippen: öffnen. Lange drücken: teilen oder löschen.", 12, GRAU, false);
         wurzel.addView(listenTipp, lp(-2, -2, 0, 0, 0, 0, 8));
+        tabZeile = new LinearLayout(this);
+        tabV = knopf("Video", AKZENT, BG, 15);
+        tabM = knopf("MP3", KARTE, TEXT, 15);
+        tabZeile.addView(tabV, lp(0, dp(46), 1, 0, 0, 5, 0));
+        tabZeile.addView(tabM, lp(0, dp(46), 1, 5, 0, 0, 0));
+        wurzel.addView(tabZeile, lp(-1, -2, 0, 0, 0, 0, 10));
+        tabV.setOnClickListener(v -> { listeTon = false; listeZeigen(); });
+        tabM.setOnClickListener(v -> { listeTon = true; listeZeigen(); });
         liste = new LinearLayout(this);
         liste.setOrientation(LinearLayout.VERTICAL);
         wurzel.addView(liste, lp(-1, -2, 0, 0, 0, 0, 0));
@@ -513,6 +534,7 @@ public class MainActivity extends Activity {
             rq.addOption("--no-playlist");
             rq.addOption("--no-mtime");
             rq.addOption("--windows-filenames");
+            rq.addOption("--write-info-json");
             rq.addOption("-o", dir.getAbsolutePath() + "/%(title).100B.%(ext)s");
             if (ton) {
                 rq.addOption("-f", "ba/b");
@@ -530,7 +552,7 @@ public class MainActivity extends Activity {
             File f = besteDatei(dir, ton);
             if (f == null) throw new Exception("Es kam keine Datei an");
             status("Wird gespeichert …");
-            Eintrag e = speichern(f);
+            Eintrag e = speichern(f, bauName(dir));
             merken(e);
             prozent(1000);
             status("Fertig: " + e.titel);
@@ -623,11 +645,45 @@ public class MainActivity extends Activity {
 
     static class Eintrag { String titel, uri, mime; }
 
+    static String feldDa(JSONObject o, String key) { return o.isNull(key) ? "" : o.optString(key, "").trim(); }
+
+    /** Name aus Benutzername und Anfang der Beschreibung bzw. Titel, z. B. "dino_kanal: Lohnt sich der Weihnachtsmarkt". */
+    static String bauName(File dir) {
+        try {
+            File[] fs = dir.listFiles();
+            File j = null;
+            if (fs != null) for (File x : fs) if (x.getName().endsWith(".info.json")) { j = x; break; }
+            if (j == null) return null;
+            JSONObject o = new JSONObject(new String(java.nio.file.Files.readAllBytes(j.toPath()), "UTF-8"));
+            String up = feldDa(o, "uploader");
+            if (up.isEmpty()) up = feldDa(o, "channel");
+            if (up.isEmpty()) up = feldDa(o, "uploader_id");
+            String text = feldDa(o, "title");
+            // TikTok liefert oft nur "TikTok video #123456...": dann lieber die Beschreibung nehmen
+            if (text.isEmpty() || text.matches("(?is).*\\bvideo\\s*#?\\d{6,}.*")) text = feldDa(o, "description");
+            text = text.replaceAll("\\s+", " ").trim();
+            if (text.length() > 60) {
+                int i = text.lastIndexOf(' ', 60);
+                text = text.substring(0, i > 25 ? i : 60).trim() + " …";
+            }
+            String name = up.isEmpty() ? text : (text.isEmpty() ? up : up + ": " + text);
+            return name.trim().isEmpty() ? null : name.trim();
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
     /** Datei in die Galerie (Filme/Dino Load) oder zur Musik (Musik/Dino Load) kopieren. */
-    static Eintrag speichern(File f) throws Exception {
+    static Eintrag speichern(File f, String label) throws Exception {
         String name = f.getName();
         int i = name.lastIndexOf('.');
         String ext = i >= 0 ? name.substring(i + 1).toLowerCase(Locale.ROOT) : "mp4";
+        if (label != null) {
+            String fn = label.replace(": ", " - ").replaceAll("[^\\p{L}\\p{N}\\p{Zs}#@._()\\-,!&]", "").replaceAll("\\s+", " ").trim();
+            if (fn.length() > 100) fn = fn.substring(0, 100).trim();
+            if (!fn.isEmpty()) name = fn + "." + ext;
+            i = name.lastIndexOf('.');
+        }
         String mime = mimeFuer(ext);
         boolean audio = mime.startsWith("audio/");
         android.content.ContentResolver cr = app.getContentResolver();
@@ -651,7 +707,7 @@ public class MainActivity extends Activity {
         fertig.put(MediaStore.MediaColumns.IS_PENDING, 0);
         cr.update(u, fertig, null, null);
         Eintrag e = new Eintrag();
-        e.titel = i > 0 ? name.substring(0, i) : name;
+        e.titel = label != null ? label : (i > 0 ? name.substring(0, i) : name);
         e.uri = u.toString();
         e.mime = mime;
         return e;
@@ -664,7 +720,7 @@ public class MainActivity extends Activity {
             JSONArray alt = new JSONArray(p.getString("liste", "[]"));
             JSONArray neu = new JSONArray();
             neu.put(new JSONObject().put("t", e.titel).put("u", e.uri).put("m", e.mime));
-            for (int i = 0; i < alt.length() && neu.length() < 30; i++) neu.put(alt.get(i));
+            for (int i = 0; i < alt.length() && neu.length() < 60; i++) neu.put(alt.get(i));
             p.edit().putString("liste", neu.toString()).apply();
         } catch (Throwable ignored) { }
     }
@@ -682,21 +738,71 @@ public class MainActivity extends Activity {
         liste.removeAllViews();
         try {
             JSONArray a = new JSONArray(sp.getString("liste", "[]"));
-            int sicht = a.length() > 0 ? View.VISIBLE : View.GONE;
-            listenKopf.setVisibility(sicht); listenTipp.setVisibility(sicht);
+            List<JSONObject> videos = new ArrayList<>(), musik = new ArrayList<>();
             for (int i = 0; i < a.length(); i++) {
-                final JSONObject o = a.getJSONObject(i);
-                final boolean ton = o.optString("m").startsWith("audio/");
-                TextView t = text((ton ? "♪  " : "▶  ") + o.optString("t"), 15, TEXT, false);
-                t.setBackground(rund(KARTE, 12));
-                t.setPadding(dp(14), dp(14), dp(14), dp(14));
-                t.setMaxLines(2);
-                t.setEllipsize(android.text.TextUtils.TruncateAt.END);
-                t.setOnClickListener(v -> oeffnen(o.optString("u"), o.optString("m")));
-                t.setOnLongClickListener(v -> { menue(o.optString("t"), o.optString("u"), o.optString("m")); return true; });
-                liste.addView(t, lp(-1, -2, 0, 0, 0, 0, 6));
+                JSONObject o = a.getJSONObject(i);
+                if (o.optString("m").startsWith("audio/")) musik.add(o); else videos.add(o);
+            }
+            int sicht = a.length() > 0 ? View.VISIBLE : View.GONE;
+            listenKopf.setVisibility(sicht); listenTipp.setVisibility(sicht); tabZeile.setVisibility(sicht);
+            tabV.setText("Video (" + videos.size() + ")");
+            tabM.setText("MP3 (" + musik.size() + ")");
+            tabV.setBackground(rund(listeTon ? KARTE : AKZENT, 14)); tabV.setTextColor(listeTon ? TEXT : BG);
+            tabM.setBackground(rund(listeTon ? AKZENT : KARTE, 14)); tabM.setTextColor(listeTon ? BG : TEXT);
+            List<JSONObject> zeigen = listeTon ? musik : videos;
+            if (zeigen.isEmpty() && a.length() > 0) liste.addView(text("Hier ist noch nichts.", 14, GRAU, false));
+            int cw = (getResources().getDisplayMetrics().widthPixels - dp(40) - dp(10)) / 2;
+            for (int i = 0; i < zeigen.size(); i += 2) {
+                LinearLayout zeile = new LinearLayout(this);
+                for (int k = 0; k < 2; k++) {
+                    if (i + k < zeigen.size()) zeile.addView(karte(zeigen.get(i + k), cw), lp(cw, -2, 0, k == 0 ? 0 : 10, 0, 0, 10));
+                    else zeile.addView(new View(this), lp(cw, 1, 0, 10, 0, 0, 0));
+                }
+                liste.addView(zeile, lp(-1, -2, 0, 0, 0, 0, 0));
             }
         } catch (Throwable ignored) { }
+    }
+
+    View karte(final JSONObject o, int cw) {
+        final String uri = o.optString("u"), mime = o.optString("m"), titel = o.optString("t");
+        final boolean ton = mime.startsWith("audio/");
+        LinearLayout k = new LinearLayout(this);
+        k.setOrientation(LinearLayout.VERTICAL);
+        k.setBackground(rund(KARTE, 14));
+        k.setClipToOutline(true);
+        FrameLayout bild = new FrameLayout(this);
+        bild.setBackgroundColor(0xFF22222E);
+        final ImageView iv = new ImageView(this);
+        iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        iv.setTag(uri);
+        bild.addView(iv, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        final TextView sym = text(ton ? "♪" : "▶", ton ? 34 : 26, ton ? AKZENT : 0xCCFFFFFF, true);
+        sym.setGravity(Gravity.CENTER);
+        bild.addView(sym, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        k.addView(bild, new LinearLayout.LayoutParams(cw, cw * 9 / 16));
+        TextView t = text(titel, 13, TEXT, false);
+        t.setMaxLines(2); t.setMinLines(2);
+        t.setEllipsize(TextUtils.TruncateAt.END);
+        t.setPadding(dp(10), dp(8), dp(10), dp(10));
+        k.addView(t, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        k.setOnClickListener(v -> oeffnen(uri, mime));
+        k.setOnLongClickListener(v -> { menue(titel, uri, mime); return true; });
+        bildLaden(uri, iv, sym, ton);
+        return k;
+    }
+
+    void bildLaden(final String uri, final ImageView iv, final TextView sym, final boolean ton) {
+        Bitmap schon = BILDER.get(uri);
+        if (schon != null) { iv.setImageBitmap(schon); if (ton) sym.setVisibility(View.GONE); return; }
+        bilderArbeit.execute(() -> {
+            try {
+                final Bitmap bm = getContentResolver().loadThumbnail(Uri.parse(uri), new Size(480, 270), null);
+                BILDER.put(uri, bm);
+                H.post(() -> {
+                    if (uri.equals(iv.getTag())) { iv.setImageBitmap(bm); if (ton) sym.setVisibility(View.GONE); }
+                });
+            } catch (Throwable ignored) { }
+        });
     }
 
     void menue(final String titel, final String uri, final String mime) {
