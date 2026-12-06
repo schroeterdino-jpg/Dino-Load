@@ -1,7 +1,13 @@
 package de.schroeter.dinoload;
 
+import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.app.DownloadManager;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
 import android.content.BroadcastReceiver;
 import android.content.ClipData;
 import android.content.ClipboardManager;
@@ -11,9 +17,11 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.res.ColorStateList;
-import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -31,6 +39,7 @@ import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
+import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -60,20 +69,35 @@ public class MainActivity extends Activity {
 
     static final String REPO = "schroeterdino-jpg/Dino-Load";
     static final int BG = 0xFF0B0B12, KARTE = 0xFF171722, AKZENT = 0xFFFF8A1F, TEXT = 0xFFF2F2F7, GRAU = 0xFF9A9AB0, ROT = 0xFFFF6B6B;
+    static final String KANAL_LAEUFT = "laeuft", KANAL_FERTIG = "fertig";
 
-    private final Handler h = new Handler(Looper.getMainLooper());
-    private final ExecutorService arbeit = Executors.newSingleThreadExecutor();
+    // Der Zustand ist statisch: der Download laeuft weiter, auch wenn die App zu ist oder neu geoeffnet wird.
+    static final Handler H = new Handler(Looper.getMainLooper());
+    static final ExecutorService arbeit = Executors.newSingleThreadExecutor();
+    static volatile MainActivity aktiv = null;
+    static volatile Context app = null;
+    static volatile boolean sichtbar = false, bereit = false, laeuft = false, abgebrochen = false, initGestartet = false;
+    static volatile String procId = null;
+    static volatile String letzterStatus = "Wird vorbereitet …";
+    static volatile int letzterProzent = 0;
+    static int letzteNotizProzent = -5;
+
+    static final String[] Q_KEY = {"beste", "1080", "720", "480"};
+    static final String[] Q_TEXT = {"Beste", "1080p", "720p", "480p"};
+
     private final ExecutorService netz = Executors.newCachedThreadPool();
 
     private EditText feld;
     private Button bVideo, bTon, bGo, bAbbruch, bPaste, bLeer, bUpd, bAppUpd;
+    private final Button[] bQ = new Button[4];
+    private LinearLayout qZeile;
+    private Switch wlanSchalter;
     private ProgressBar balken;
-    private TextView status, version;
+    private TextView status, version, listenKopf, listenTipp;
     private LinearLayout liste, wurzel;
-    private TextView listenKopf;
 
-    private boolean bereit = false, laeuft = false, nurTon = false, abgebrochen = false;
-    private String procId = null;
+    private boolean nurTon = false;
+    private String quali = "1080";
     private String updUrl = null;
     private long downloadId = -1;
     private BroadcastReceiver downloadFertig;
@@ -88,9 +112,9 @@ public class MainActivity extends Activity {
         return g;
     }
 
-    Button knopf(String text, int hinter, int vorne, int sp) {
+    Button knopf(String text, int hinter, int vorne, int sz) {
         Button b = new Button(this);
-        b.setText(text); b.setAllCaps(false); b.setTextColor(vorne); b.setTextSize(sp);
+        b.setText(text); b.setAllCaps(false); b.setTextColor(vorne); b.setTextSize(sz);
         b.setTypeface(Typeface.DEFAULT_BOLD);
         b.setBackground(rund(hinter, 14));
         b.setStateListAnimator(null);
@@ -113,7 +137,13 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle b) {
         super.onCreate(b);
+        aktiv = this;
+        app = getApplicationContext();
         sp = getSharedPreferences("dinoload", MODE_PRIVATE);
+        kanaeleAnlegen(app);
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 1);
+        }
         getWindow().setStatusBarColor(BG);
         getWindow().setNavigationBarColor(BG);
 
@@ -151,7 +181,24 @@ public class MainActivity extends Activity {
         bTon = knopf("MP3 (nur Ton)", KARTE, TEXT, 17);
         z2.addView(bVideo, lp(0, dp(56), 1, 0, 0, 6, 0));
         z2.addView(bTon, lp(0, dp(56), 1, 6, 0, 0, 0));
-        wurzel.addView(z2, lp(-1, -2, 0, 0, 0, 0, 14));
+        wurzel.addView(z2, lp(-1, -2, 0, 0, 0, 0, 10));
+
+        // Qualitaet (nur bei Video)
+        qZeile = new LinearLayout(this);
+        for (int i = 0; i < 4; i++) {
+            final String key = Q_KEY[i];
+            bQ[i] = knopf(Q_TEXT[i], KARTE, TEXT, 14);
+            bQ[i].setOnClickListener(v -> qualitaet(key, true));
+            qZeile.addView(bQ[i], lp(0, dp(44), 1, i == 0 ? 0 : 4, 0, i == 3 ? 0 : 4, 0));
+        }
+        wurzel.addView(qZeile, lp(-1, -2, 0, 0, 0, 0, 10));
+
+        wlanSchalter = new Switch(this);
+        wlanSchalter.setText("Nur im WLAN laden");
+        wlanSchalter.setTextColor(TEXT); wlanSchalter.setTextSize(16);
+        wlanSchalter.setChecked(sp.getBoolean("wlan", false));
+        wlanSchalter.setOnCheckedChangeListener((v, an) -> sp.edit().putBoolean("wlan", an).apply());
+        wurzel.addView(wlanSchalter, lp(-1, -2, 0, 4, 2, 4, 12));
 
         bGo = knopf("Download", AKZENT, BG, 22);
         wurzel.addView(bGo, lp(-1, dp(68), 0, 0, 0, 0, 10));
@@ -162,7 +209,7 @@ public class MainActivity extends Activity {
         balken.setProgressBackgroundTintList(ColorStateList.valueOf(KARTE));
         wurzel.addView(balken, lp(-1, dp(10), 0, 0, 4, 0, 6));
 
-        status = text("Wird vorbereitet …", 15, GRAU, false);
+        status = text(letzterStatus, 15, GRAU, false);
         wurzel.addView(status, lp(-1, -2, 0, 0, 0, 0, 8));
 
         bAbbruch = knopf("Abbrechen", KARTE, ROT, 16);
@@ -170,7 +217,9 @@ public class MainActivity extends Activity {
         bAbbruch.setVisibility(View.GONE);
 
         listenKopf = text("Fertig geladen", 18, TEXT, true);
-        wurzel.addView(listenKopf, lp(-2, -2, 0, 0, 18, 0, 8));
+        wurzel.addView(listenKopf, lp(-2, -2, 0, 0, 18, 0, 2));
+        listenTipp = text("Antippen: öffnen. Lange drücken: teilen oder löschen.", 12, GRAU, false);
+        wurzel.addView(listenTipp, lp(-2, -2, 0, 0, 0, 0, 8));
         liste = new LinearLayout(this);
         liste.setOrientation(LinearLayout.VERTICAL);
         wurzel.addView(liste, lp(-1, -2, 0, 0, 0, 0, 0));
@@ -197,7 +246,9 @@ public class MainActivity extends Activity {
             if (updUrl != null) updateLaden(updUrl); else appUpdateSuchen(true);
         });
 
+        qualitaet(sp.getString("quali", "1080"), false);
         modus(false);
+        balken.setProgress(letzterProzent);
         knoepfe();
         listeZeigen();
         linkAusIntent(getIntent());
@@ -206,29 +257,42 @@ public class MainActivity extends Activity {
             String vn = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
             version.setText("Dino Load " + vn);
         } catch (Throwable ignored) { }
+        versionZeigen();
 
-        arbeit.execute(() -> {
-            try {
-                YoutubeDL.getInstance().init(getApplication());
-                FFmpeg.getInstance().init(getApplication());
-                bereit = true;
-                ui(() -> { status("Bereit. Link einfügen und Download drücken."); knoepfe(); versionZeigen(); });
-            } catch (Throwable t) {
-                ui(() -> status("Start fehlgeschlagen: " + kurz(t)));
-                return;
-            }
-            // Downloader alle paar Tage von selbst auffrischen (YouTube und Co. aendern oft etwas)
-            long zuletzt = sp.getLong("ytdlpUpdate", 0);
-            if (System.currentTimeMillis() - zuletzt > 3L * 24 * 3600 * 1000) {
+        if (!initGestartet) {
+            initGestartet = true;
+            arbeit.execute(() -> {
                 try {
-                    YoutubeDL.getInstance().updateYoutubeDL(getApplication(), YoutubeDL.UpdateChannel.NIGHTLY.INSTANCE);
-                    sp.edit().putLong("ytdlpUpdate", System.currentTimeMillis()).apply();
-                    ui(this::versionZeigen);
-                } catch (Throwable ignored) { }
-            }
-        });
+                    YoutubeDL.getInstance().init(app);
+                    FFmpeg.getInstance().init(app);
+                    bereit = true;
+                    if (!laeuft) status("Bereit. Link einfügen und Download drücken.");
+                    knoepfeNeu();
+                    versionNeu();
+                } catch (Throwable t) {
+                    status("Start fehlgeschlagen: " + kurz(t));
+                    return;
+                }
+                // Downloader alle paar Tage von selbst auffrischen (YouTube und Co. aendern oft etwas)
+                SharedPreferences p = app.getSharedPreferences("dinoload", MODE_PRIVATE);
+                long zuletzt = p.getLong("ytdlpUpdate", 0);
+                if (System.currentTimeMillis() - zuletzt > 3L * 24 * 3600 * 1000) {
+                    try {
+                        YoutubeDL.getInstance().updateYoutubeDL(app, YoutubeDL.UpdateChannel.NIGHTLY.INSTANCE);
+                        p.edit().putLong("ytdlpUpdate", System.currentTimeMillis()).apply();
+                        versionNeu();
+                    } catch (Throwable ignored) { }
+                }
+            });
+        }
         appUpdateSuchen(false);
     }
+
+    @Override
+    protected void onStart() { super.onStart(); sichtbar = true; aktiv = this; }
+
+    @Override
+    protected void onStop() { super.onStop(); sichtbar = false; }
 
     @Override
     protected void onNewIntent(Intent in) {
@@ -247,19 +311,82 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        if (aktiv == this) aktiv = null;
         if (downloadFertig != null) { try { unregisterReceiver(downloadFertig); } catch (Throwable ignored) { } }
     }
 
+    // ---------- Anzeige aus dem Hintergrund (statisch, trifft immer die gerade offene App) ----------
+    static void status(final String s) {
+        letzterStatus = s;
+        H.post(() -> { MainActivity a = aktiv; if (a != null) a.status.setText(s); });
+    }
+
+    static void prozent(final int p) {
+        letzterProzent = p;
+        H.post(() -> { MainActivity a = aktiv; if (a != null) a.balken.setProgress(p); });
+    }
+
+    static void knoepfeNeu() { H.post(() -> { MainActivity a = aktiv; if (a != null) a.knoepfe(); }); }
+
+    static void versionNeu() { H.post(() -> { MainActivity a = aktiv; if (a != null) a.versionZeigen(); }); }
+
+    static void listeNeu() { H.post(() -> { MainActivity a = aktiv; if (a != null) a.listeZeigen(); }); }
+
+    // ---------- Benachrichtigungen ----------
+    static void kanaeleAnlegen(Context c) {
+        if (Build.VERSION.SDK_INT < 26) return;
+        NotificationManager nm = (NotificationManager) c.getSystemService(Context.NOTIFICATION_SERVICE);
+        nm.createNotificationChannel(new NotificationChannel(KANAL_LAEUFT, "Download läuft", NotificationManager.IMPORTANCE_LOW));
+        nm.createNotificationChannel(new NotificationChannel(KANAL_FERTIG, "Download fertig", NotificationManager.IMPORTANCE_DEFAULT));
+    }
+
+    static PendingIntent appOeffnen(Context c) {
+        Intent i = new Intent(c, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        return PendingIntent.getActivity(c, 0, i, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+    }
+
+    static Notification laeuftNotiz(Context c, String text, int p) {
+        Notification.Builder b = new Notification.Builder(c, KANAL_LAEUFT)
+                .setSmallIcon(android.R.drawable.stat_sys_download)
+                .setContentTitle("Dino Load")
+                .setContentText(text)
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+                .setContentIntent(appOeffnen(c));
+        if (p >= 0) b.setProgress(1000, p, false); else b.setProgress(0, 0, true);
+        return b.build();
+    }
+
+    static void laeuftNotizZeigen(String text, int p) {
+        try {
+            if (!laeuft || app == null) return;
+            NotificationManager nm = (NotificationManager) app.getSystemService(Context.NOTIFICATION_SERVICE);
+            nm.notify(DownloadService.NOTIZ_ID, laeuftNotiz(app, text, p));
+        } catch (Throwable ignored) { }
+    }
+
+    static void fertigNotiz(String titel, String text) {
+        try {
+            if (sichtbar || app == null) return;
+            NotificationManager nm = (NotificationManager) app.getSystemService(Context.NOTIFICATION_SERVICE);
+            Notification n = new Notification.Builder(app, KANAL_FERTIG)
+                    .setSmallIcon(android.R.drawable.stat_sys_download_done)
+                    .setContentTitle(titel)
+                    .setContentText(text)
+                    .setAutoCancel(true)
+                    .setContentIntent(appOeffnen(app))
+                    .build();
+            nm.notify(2, n);
+        } catch (Throwable ignored) { }
+    }
+
     // ---------- kleine Helfer ----------
-    void ui(Runnable r) { runOnUiThread(r); }
-
-    void status(final String s) { ui(() -> status.setText(s)); }
-
     void toast(String s) { Toast.makeText(this, s, Toast.LENGTH_SHORT).show(); }
 
     void versionZeigen() {
         try {
-            String v = YoutubeDL.getInstance().versionName(getApplication());
+            if (!bereit) return;
+            String v = YoutubeDL.getInstance().versionName(app);
             String alt = version.getText().toString();
             int i = alt.indexOf(" | ");
             if (i >= 0) alt = alt.substring(0, i);
@@ -272,6 +399,7 @@ public class MainActivity extends Activity {
         bGo.setEnabled(frei); bGo.setAlpha(frei ? 1f : 0.45f);
         bUpd.setEnabled(frei); bUpd.setAlpha(frei ? 1f : 0.45f);
         bVideo.setEnabled(!laeuft); bTon.setEnabled(!laeuft);
+        for (Button q : bQ) q.setEnabled(!laeuft);
         bAbbruch.setVisibility(laeuft ? View.VISIBLE : View.GONE);
         wurzel.setKeepScreenOn(laeuft);
     }
@@ -280,6 +408,17 @@ public class MainActivity extends Activity {
         nurTon = ton;
         bVideo.setBackground(rund(ton ? KARTE : AKZENT, 14)); bVideo.setTextColor(ton ? TEXT : BG);
         bTon.setBackground(rund(ton ? AKZENT : KARTE, 14)); bTon.setTextColor(ton ? BG : TEXT);
+        qZeile.setVisibility(ton ? View.GONE : View.VISIBLE);
+    }
+
+    void qualitaet(String key, boolean merken) {
+        quali = key;
+        if (merken) sp.edit().putString("quali", key).apply();
+        for (int i = 0; i < 4; i++) {
+            boolean an = Q_KEY[i].equals(key);
+            bQ[i].setBackground(rund(an ? AKZENT : KARTE, 14));
+            bQ[i].setTextColor(an ? BG : TEXT);
+        }
     }
 
     static String linkAusText(String s) {
@@ -306,7 +445,7 @@ public class MainActivity extends Activity {
     void linkAusIntent(Intent in) {
         if (in == null || !Intent.ACTION_SEND.equals(in.getAction())) return;
         String link = linkAusText(in.getStringExtra(Intent.EXTRA_TEXT));
-        if (link != null) { feld.setText(link); status("Link übernommen. Download drücken."); }
+        if (link != null) { feld.setText(link); if (!laeuft) status("Link übernommen. Download drücken."); }
     }
 
     static String kurz(Throwable t) {
@@ -322,74 +461,110 @@ public class MainActivity extends Activity {
         return best;
     }
 
+    static boolean imWlan(Context c) {
+        try {
+            ConnectivityManager cm = (ConnectivityManager) c.getSystemService(Context.CONNECTIVITY_SERVICE);
+            Network n = cm.getActiveNetwork();
+            if (n == null) return false;
+            NetworkCapabilities nc = cm.getNetworkCapabilities(n);
+            return nc != null && (nc.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) || nc.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET));
+        } catch (Throwable t) {
+            return true; // im Zweifel nicht blockieren
+        }
+    }
+
     // ---------- Download ----------
     void starten() {
         if (!bereit || laeuft) return;
         final String url = linkAusText(feld.getText().toString());
         if (url == null) { toast("Bitte erst einen Link einfügen"); return; }
-        final boolean ton = nurTon;
-        final String pid = "dl" + System.currentTimeMillis();
-        procId = pid; abgebrochen = false; laeuft = true;
-        knoepfe();
-        balken.setProgress(0);
-        status("Starte …");
-
-        arbeit.execute(() -> {
-            File dir = new File(getCacheDir(), "dl/" + System.currentTimeMillis());
-            dir.mkdirs();
-            try {
-                YoutubeDLRequest rq = new YoutubeDLRequest(url);
-                rq.addOption("--no-playlist");
-                rq.addOption("--no-mtime");
-                rq.addOption("--windows-filenames");
-                rq.addOption("-o", dir.getAbsolutePath() + "/%(title).100B.%(ext)s");
-                if (ton) {
-                    rq.addOption("-f", "ba/b");
-                    rq.addOption("-x");
-                    rq.addOption("--audio-format", "mp3");
-                    rq.addOption("--audio-quality", "0");
-                } else {
-                    rq.addOption("-f", "bv*[vcodec^=avc1][height<=1080]+ba[ext=m4a]/bv*[height<=1080]+ba/b[height<=1080]/b");
-                    rq.addOption("--merge-output-format", "mp4");
-                }
-                YoutubeDL.getInstance().execute(rq, pid, (p, eta, line) -> {
-                    fortschritt(p, eta, line);
-                    return Unit.INSTANCE;
-                });
-                File f = besteDatei(dir, ton);
-                if (f == null) throw new Exception("Es kam keine Datei an");
-                status("Wird gespeichert …");
-                final Eintrag e = speichern(f);
-                merken(e);
-                ui(() -> {
-                    balken.setProgress(1000);
-                    status("Fertig: " + e.titel);
-                    listeZeigen();
-                });
-            } catch (Throwable t) {
-                if (abgebrochen) {
-                    ui(() -> { balken.setProgress(0); status("Abgebrochen"); });
-                } else {
-                    final String m = kurz(t);
-                    ui(() -> { balken.setProgress(0); status("Das ging nicht: " + m + "\nTipp: unten \"Downloader aktualisieren\" drücken und noch einmal versuchen."); });
-                }
-            } finally {
-                loeschen(dir);
-                laeuft = false;
-                ui(this::knoepfe);
-            }
-        });
-    }
-
-    void fortschritt(float p, long eta, String line) {
-        final String l = line == null ? "" : line;
-        if (l.contains("[Merger]") || l.contains("[ExtractAudio]") || l.contains("[VideoConvertor]") || l.contains("[Fixup")) {
-            ui(() -> { balken.setProgress(1000); status.setText("Wird fertig gemacht …"); });
+        if (wlanSchalter.isChecked() && !imWlan(this)) {
+            status("Gerade kein WLAN. Schalte \"Nur im WLAN laden\" aus, wenn du mobil laden willst.");
             return;
         }
-        final int pr = p < 0 ? 0 : (int) (p * 10);
-        final String s = p < 0 ? "Lade …" : String.format(Locale.GERMANY, "Lade … %.0f %%%s", p, eta > 0 ? "  (noch " + eta + " s)" : "");
-        ui(() -> { balken.setProgress(pr); status.setText(s); });
+        final boolean ton = nurTon;
+        final String q = quali;
+        final String pid = "dl" + System.currentTimeMillis();
+        procId = pid; abgebrochen = false; laeuft = true; letzteNotizProzent = -5;
+        knoepfe();
+        balken.setProgress(0);
+        letzterProzent = 0;
+        status("Starte …");
+        try { startForegroundService(new Intent(this, DownloadService.class)); } catch (Throwable ignored) { }
+        arbeit.execute(() -> lade(url, ton, q, pid));
+    }
+
+    static String formatFuer(String q) {
+        if ("beste".equals(q)) return "bv*[vcodec^=avc1]+ba[ext=m4a]/bv*+ba/b";
+        String hh = "[height<=" + q + "]";
+        return "bv*[vcodec^=avc1]" + hh + "+ba[ext=m4a]/bv*" + hh + "+ba/b" + hh + "/b";
+    }
+
+    static void lade(String url, boolean ton, String q, String pid) {
+        File dir = new File(app.getCacheDir(), "dl/" + System.currentTimeMillis());
+        dir.mkdirs();
+        try {
+            YoutubeDLRequest rq = new YoutubeDLRequest(url);
+            rq.addOption("--no-playlist");
+            rq.addOption("--no-mtime");
+            rq.addOption("--windows-filenames");
+            rq.addOption("-o", dir.getAbsolutePath() + "/%(title).100B.%(ext)s");
+            if (ton) {
+                rq.addOption("-f", "ba/b");
+                rq.addOption("-x");
+                rq.addOption("--audio-format", "mp3");
+                rq.addOption("--audio-quality", "0");
+            } else {
+                rq.addOption("-f", formatFuer(q));
+                rq.addOption("--merge-output-format", "mp4");
+            }
+            YoutubeDL.getInstance().execute(rq, pid, (p, eta, line) -> {
+                fortschritt(p, eta, line);
+                return Unit.INSTANCE;
+            });
+            File f = besteDatei(dir, ton);
+            if (f == null) throw new Exception("Es kam keine Datei an");
+            status("Wird gespeichert …");
+            Eintrag e = speichern(f);
+            merken(e);
+            prozent(1000);
+            status("Fertig: " + e.titel);
+            listeNeu();
+            fertigNotiz("Fertig geladen", e.titel);
+        } catch (Throwable t) {
+            if (abgebrochen) {
+                prozent(0);
+                status("Abgebrochen");
+            } else {
+                String m = kurz(t);
+                prozent(0);
+                status("Das ging nicht: " + m + "\nTipp: unten \"Downloader aktualisieren\" drücken und noch einmal versuchen.");
+                fertigNotiz("Download fehlgeschlagen", m);
+            }
+        } finally {
+            loeschen(dir);
+            laeuft = false;
+            try { app.stopService(new Intent(app, DownloadService.class)); } catch (Throwable ignored) { }
+            knoepfeNeu();
+        }
+    }
+
+    static void fortschritt(float p, long eta, String line) {
+        String l = line == null ? "" : line;
+        if (l.contains("[Merger]") || l.contains("[ExtractAudio]") || l.contains("[VideoConvertor]") || l.contains("[Fixup")) {
+            prozent(1000);
+            status("Wird fertig gemacht …");
+            laeuftNotizZeigen("Wird fertig gemacht …", 1000);
+            return;
+        }
+        int pr = p < 0 ? 0 : (int) (p * 10);
+        String s = p < 0 ? "Lade …" : String.format(Locale.GERMANY, "Lade … %.0f %%%s", p, eta > 0 ? "  (noch " + eta + " s)" : "");
+        prozent(pr);
+        status(s);
+        if (Math.abs(pr - letzteNotizProzent) >= 20) {
+            letzteNotizProzent = pr;
+            laeuftNotizZeigen(s, p < 0 ? -1 : pr);
+        }
     }
 
     void abbrechen() {
@@ -444,31 +619,32 @@ public class MainActivity extends Activity {
     static class Eintrag { String titel, uri, mime; }
 
     /** Datei in die Galerie (Filme/Dino Load) oder zur Musik (Musik/Dino Load) kopieren. */
-    Eintrag speichern(File f) throws Exception {
+    static Eintrag speichern(File f) throws Exception {
         String name = f.getName();
         int i = name.lastIndexOf('.');
         String ext = i >= 0 ? name.substring(i + 1).toLowerCase(Locale.ROOT) : "mp4";
         String mime = mimeFuer(ext);
         boolean audio = mime.startsWith("audio/");
+        android.content.ContentResolver cr = app.getContentResolver();
         ContentValues v = new ContentValues();
         v.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
         v.put(MediaStore.MediaColumns.MIME_TYPE, mime);
         v.put(MediaStore.MediaColumns.RELATIVE_PATH, (audio ? Environment.DIRECTORY_MUSIC : Environment.DIRECTORY_MOVIES) + "/Dino Load");
         v.put(MediaStore.MediaColumns.IS_PENDING, 1);
         Uri sammlung = audio ? MediaStore.Audio.Media.EXTERNAL_CONTENT_URI : MediaStore.Video.Media.EXTERNAL_CONTENT_URI;
-        Uri u = getContentResolver().insert(sammlung, v);
+        Uri u = cr.insert(sammlung, v);
         if (u == null) throw new Exception("Speichern auf dem Handy ging nicht");
-        try (InputStream in = new FileInputStream(f); OutputStream out = getContentResolver().openOutputStream(u)) {
+        try (InputStream in = new FileInputStream(f); OutputStream out = cr.openOutputStream(u)) {
             if (out == null) throw new Exception("Speichern auf dem Handy ging nicht");
             byte[] buf = new byte[65536]; int n;
             while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
         } catch (Exception e) {
-            getContentResolver().delete(u, null, null);
+            cr.delete(u, null, null);
             throw e;
         }
         ContentValues fertig = new ContentValues();
         fertig.put(MediaStore.MediaColumns.IS_PENDING, 0);
-        getContentResolver().update(u, fertig, null, null);
+        cr.update(u, fertig, null, null);
         Eintrag e = new Eintrag();
         e.titel = i > 0 ? name.substring(0, i) : name;
         e.uri = u.toString();
@@ -477,12 +653,22 @@ public class MainActivity extends Activity {
     }
 
     // ---------- Liste der fertigen Downloads ----------
-    void merken(Eintrag e) {
+    static void merken(Eintrag e) {
         try {
-            JSONArray alt = new JSONArray(sp.getString("liste", "[]"));
+            SharedPreferences p = app.getSharedPreferences("dinoload", MODE_PRIVATE);
+            JSONArray alt = new JSONArray(p.getString("liste", "[]"));
             JSONArray neu = new JSONArray();
             neu.put(new JSONObject().put("t", e.titel).put("u", e.uri).put("m", e.mime));
             for (int i = 0; i < alt.length() && neu.length() < 30; i++) neu.put(alt.get(i));
+            p.edit().putString("liste", neu.toString()).apply();
+        } catch (Throwable ignored) { }
+    }
+
+    void ausListeNehmen(String uri) {
+        try {
+            JSONArray alt = new JSONArray(sp.getString("liste", "[]"));
+            JSONArray neu = new JSONArray();
+            for (int i = 0; i < alt.length(); i++) if (!uri.equals(alt.getJSONObject(i).optString("u"))) neu.put(alt.get(i));
             sp.edit().putString("liste", neu.toString()).apply();
         } catch (Throwable ignored) { }
     }
@@ -491,7 +677,8 @@ public class MainActivity extends Activity {
         liste.removeAllViews();
         try {
             JSONArray a = new JSONArray(sp.getString("liste", "[]"));
-            listenKopf.setVisibility(a.length() > 0 ? View.VISIBLE : View.GONE);
+            int sicht = a.length() > 0 ? View.VISIBLE : View.GONE;
+            listenKopf.setVisibility(sicht); listenTipp.setVisibility(sicht);
             for (int i = 0; i < a.length(); i++) {
                 final JSONObject o = a.getJSONObject(i);
                 final boolean ton = o.optString("m").startsWith("audio/");
@@ -501,9 +688,45 @@ public class MainActivity extends Activity {
                 t.setMaxLines(2);
                 t.setEllipsize(android.text.TextUtils.TruncateAt.END);
                 t.setOnClickListener(v -> oeffnen(o.optString("u"), o.optString("m")));
+                t.setOnLongClickListener(v -> { menue(o.optString("t"), o.optString("u"), o.optString("m")); return true; });
                 liste.addView(t, lp(-1, -2, 0, 0, 0, 0, 6));
             }
         } catch (Throwable ignored) { }
+    }
+
+    void menue(final String titel, final String uri, final String mime) {
+        new AlertDialog.Builder(this)
+                .setTitle(titel)
+                .setItems(new String[]{"Teilen", "Löschen"}, (d, was) -> {
+                    if (was == 0) teilen(uri, mime); else loeschenFragen(titel, uri);
+                })
+                .show();
+    }
+
+    void teilen(String uri, String mime) {
+        try {
+            Intent s = new Intent(Intent.ACTION_SEND).setType(mime)
+                    .putExtra(Intent.EXTRA_STREAM, Uri.parse(uri))
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            startActivity(Intent.createChooser(s, "Teilen mit"));
+        } catch (Throwable t) {
+            toast("Teilen ging nicht (Datei vielleicht gelöscht)");
+        }
+    }
+
+    void loeschenFragen(String titel, final String uri) {
+        new AlertDialog.Builder(this)
+                .setTitle("Wirklich löschen?")
+                .setMessage(titel)
+                .setPositiveButton("Löschen", (d, w) -> {
+                    try { getContentResolver().delete(Uri.parse(uri), null, null); } catch (Throwable t) {
+                        toast("Die Datei lässt sich nicht löschen. Bitte in der Galerie löschen.");
+                    }
+                    ausListeNehmen(uri);
+                    listeZeigen();
+                })
+                .setNegativeButton("Abbrechen", null)
+                .show();
     }
 
     void oeffnen(String uri, String mime) {
@@ -522,15 +745,15 @@ public class MainActivity extends Activity {
         status("Downloader wird aktualisiert …");
         arbeit.execute(() -> {
             try {
-                YoutubeDL.UpdateStatus s = YoutubeDL.getInstance().updateYoutubeDL(getApplication(), YoutubeDL.UpdateChannel.NIGHTLY.INSTANCE);
-                sp.edit().putLong("ytdlpUpdate", System.currentTimeMillis()).apply();
+                YoutubeDL.UpdateStatus s = YoutubeDL.getInstance().updateYoutubeDL(app, YoutubeDL.UpdateChannel.NIGHTLY.INSTANCE);
+                app.getSharedPreferences("dinoload", MODE_PRIVATE).edit().putLong("ytdlpUpdate", System.currentTimeMillis()).apply();
                 status(s == YoutubeDL.UpdateStatus.ALREADY_UP_TO_DATE ? "Der Downloader ist schon aktuell." : "Der Downloader ist jetzt aktuell.");
-                ui(this::versionZeigen);
+                versionNeu();
             } catch (Throwable t) {
                 status("Aktualisieren ging nicht: " + kurz(t));
             } finally {
                 laeuft = false;
-                ui(this::knoepfe);
+                knoepfeNeu();
             }
         });
     }
@@ -553,12 +776,12 @@ public class MainActivity extends Activity {
                 final String url = j.getJSONArray("assets").getJSONObject(0).getString("browser_download_url");
                 long mein = getPackageManager().getPackageInfo(getPackageName(), 0).getLongVersionCode();
                 if (neu > mein) {
-                    ui(() -> { updUrl = url; bAppUpd.setText("Update installieren (Version " + neu + ")"); bAppUpd.setBackground(rund(AKZENT, 14)); bAppUpd.setTextColor(BG); });
+                    runOnUiThread(() -> { updUrl = url; bAppUpd.setText("Update installieren (Version " + neu + ")"); bAppUpd.setBackground(rund(AKZENT, 14)); bAppUpd.setTextColor(BG); });
                 } else if (laut) {
-                    ui(() -> toast("Du hast die neueste Version"));
+                    runOnUiThread(() -> toast("Du hast die neueste Version"));
                 }
             } catch (Throwable t) {
-                if (laut) ui(() -> toast("Update-Suche ging gerade nicht"));
+                if (laut) runOnUiThread(() -> toast("Update-Suche ging gerade nicht"));
             }
         });
     }
